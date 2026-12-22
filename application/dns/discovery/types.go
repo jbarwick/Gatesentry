@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"net"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -42,12 +43,18 @@ type Device struct {
 
 	// --- Identity: how we recognize this device across IP changes ---
 
-	// Hostnames observed via DHCP Option 12.
-	// Most recent first. The first entry is the "primary" hostname.
+	// Hostnames observed via DHCP Option 12 / DDNS / mDNS.
+	// First entry is the primary hostname. Extra aliases expire (NameTTL).
 	Hostnames []string `json:"hostnames,omitempty"`
 
 	// MDNSNames observed via Bonjour/mDNS service discovery.
+	// These are aliases and expire (NameTTL) unless re-observed.
 	MDNSNames []string `json:"mdns_names,omitempty"`
+
+	// HostnameSeen / MDNSNameSeen is last observation time per normalized name.
+	// Missing stamps on extra names are treated as already expired.
+	HostnameSeen map[string]time.Time `json:"hostname_seen,omitempty"`
+	MDNSNameSeen map[string]time.Time `json:"mdns_name_seen,omitempty"`
 
 	// MACs observed for this device. May change with MAC randomization.
 	// Stored as lowercase colon-separated (e.g., "aa:bb:cc:dd:ee:ff").
@@ -75,9 +82,24 @@ type Device struct {
 	// LastSeen is when the device was last observed (any method).
 	LastSeen time.Time `json:"last_seen"`
 
-	// Online indicates whether the device has been seen within the
-	// configured online threshold (default: 5 minutes).
+	// LastDNSQuery is when a DNS query was last observed from this device
+	// (passive discovery). Distinct from LastSeen, which also updates on
+	// mDNS/DDNS. Zero if no DNS query has been seen.
+	LastDNSQuery time.Time `json:"last_dns_query,omitempty"`
+
+	// Online is true only when the most recent ICMP ping succeeded.
+	// It is not derived from DNS activity — quiet devices can still be online.
 	Online bool `json:"online"`
+
+	// PingStatus is "online", "offline", or "unknown".
+	// unknown: not yet probed, no IP to ping, or ping is unavailable.
+	PingStatus string `json:"ping_status"`
+
+	// LastPing is when reachability was last probed.
+	LastPing time.Time `json:"last_ping,omitempty"`
+
+	// PingRTTMs is the last successful ping round-trip time in milliseconds.
+	PingRTTMs int64 `json:"ping_rtt_ms,omitempty"`
 
 	// --- User-managed fields ---
 
@@ -104,12 +126,11 @@ type Device struct {
 
 // GetDisplayName returns the best available name for this device.
 // Priority: ManualName > first Hostname > first MDNSName > "Unknown (<MAC>)" > "Unknown (<IPv4>)"
+// DisplayName is a derived cache and is not used as a source (it used to
+// freeze a stolen mDNS name as the title).
 func (d *Device) GetDisplayName() string {
 	if d.ManualName != "" {
 		return d.ManualName
-	}
-	if d.DisplayName != "" {
-		return d.DisplayName
 	}
 	if len(d.Hostnames) > 0 {
 		return d.Hostnames[0]
@@ -194,7 +215,7 @@ func (r *DnsRecord) ToRR() dns.RR {
 				Class:  dns.ClassINET,
 				Ttl:    r.TTL,
 			},
-			AAAA: net.ParseIP(r.Value),
+			AAAA: net.ParseIP(r.Value).To16(),
 		}
 	case dns.TypePTR:
 		return &dns.PTR{
@@ -231,6 +252,75 @@ const DefaultTTL uint32 = 60
 // ManualTTL for manually-entered records.
 const ManualTTL uint32 = 300
 
-// OnlineThreshold is how recently a device must have been seen
-// to be considered "online".
+// OnlineThreshold is how recently a DNS query must have been seen
+// to treat DNS activity as "recent" in the UI.
 const OnlineThreshold = 5 * time.Minute
+
+// NameTTL is how long an extra hostname or mDNS alias is kept without
+// being seen again. Primary hostname (Hostnames[0]) does not expire.
+// Unstamped extras in old persist files are treated as already expired.
+const NameTTL = 7 * 24 * time.Hour
+
+// Ping status values returned in Device.PingStatus.
+const (
+	PingStatusOnline  = "online"
+	PingStatusOffline = "offline"
+	PingStatusUnknown = "unknown"
+)
+
+// HasRecentDNS reports whether a DNS query was observed within threshold.
+func (d *Device) HasRecentDNS(threshold time.Duration) bool {
+	if d == nil || d.LastDNSQuery.IsZero() {
+		return false
+	}
+	return time.Since(d.LastDNSQuery) < threshold
+}
+
+// hostnameKey normalizes a name for identity comparison (case, .local, DNS chars).
+func hostnameKey(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, ".")
+	s = strings.ToLower(s)
+	s = strings.TrimSuffix(s, ".local")
+	return SanitizeDNSName(s)
+}
+
+// HasIdentity reports whether the device already has a name.
+func (d *Device) HasIdentity() bool {
+	if d == nil {
+		return false
+	}
+	return d.DNSName != "" || len(d.Hostnames) > 0 || len(d.MDNSNames) > 0 || d.ManualName != ""
+}
+
+// HasHostnameKey reports whether any of this device's names normalize to key.
+func (d *Device) HasHostnameKey(key string) bool {
+	if d == nil || key == "" {
+		return false
+	}
+	if hostnameKey(d.DNSName) == key || hostnameKey(d.ManualName) == key {
+		return true
+	}
+	for _, h := range d.Hostnames {
+		if hostnameKey(h) == key {
+			return true
+		}
+	}
+	for _, m := range d.MDNSNames {
+		if hostnameKey(m) == key {
+			return true
+		}
+	}
+	return false
+}
+
+// PingTarget returns the address to probe: IPv4 preferred, then IPv6.
+func (d *Device) PingTarget() string {
+	if d == nil {
+		return ""
+	}
+	if d.IPv4 != "" {
+		return d.IPv4
+	}
+	return d.IPv6
+}

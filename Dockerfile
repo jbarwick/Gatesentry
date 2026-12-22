@@ -12,7 +12,7 @@
 
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata iputils
 
 WORKDIR /usr/local/gatesentry
 
@@ -22,10 +22,13 @@ COPY bin/gatesentrybin ./gatesentry-bin
 # Pre-create the data directory (volume mount point for persistent state)
 RUN mkdir -p /usr/local/gatesentry/gatesentry
 
-# Ports:
-#   53     - DNS server (UDP + TCP)
-#   80     - Web admin UI
-#   10413  - HTTP(S) filtering proxy
-EXPOSE 53/udp 53/tcp 80 10413
+# Documented ports (actual binds come from env; host-network often uses 53/80):
+#   10053  - DNS (bridged sample)
+#   8080   - Admin UI (GS_ADMIN_PORT)
+#   9877   - Admin HTTPS (GS_ADMIN_PORT_SSL)
+#   10413  - HTTP(S) proxy
+#   10414  - Transparent proxy
+#   5353   - mDNS
+EXPOSE 10053/udp 10053/tcp 8080/tcp 9877/tcp 10413/tcp 10414/tcp 5353/udp
 
 ENTRYPOINT ["./gatesentry-bin"]

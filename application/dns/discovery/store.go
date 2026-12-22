@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +36,7 @@ func SanitizeDNSName(name string) string {
 }
 
 // reverseIPv4 converts an IPv4 address to its in-addr.arpa PTR name.
-// Example: "192.168.1.100" → "100.1.168.192.in-addr.arpa"
+// Example: "192.0.2.100" → "100.2.0.192.in-addr.arpa"
 func reverseIPv4(ip string) string {
 	parts := strings.Split(ip, ".")
 	if len(parts) != 4 {
@@ -46,7 +47,7 @@ func reverseIPv4(ip string) string {
 }
 
 // reverseIPv6 converts an IPv6 address to its ip6.arpa PTR name.
-// Example: "fd00:1234:5678::24a" → "a.4.2.0.0.0.0.0...ip6.arpa"
+// Example: "2001:db8::24a" → "a.4.2.0.0.0.0.0...ip6.arpa"
 func reverseIPv6(ipStr string) string {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
@@ -87,7 +88,7 @@ type DeviceStore struct {
 	recordsByName map[string][]DnsRecord
 
 	// recordsByReverse maps reverse PTR name → []DnsRecord.
-	// Example key: "100.1.168.192.in-addr.arpa"
+	// Example key: "100.2.0.192.in-addr.arpa"
 	recordsByReverse map[string][]DnsRecord
 
 	// deviceByHostname maps lowercase hostname → device ID for matching.
@@ -105,6 +106,10 @@ type DeviceStore struct {
 	// and "macmini.jvj28.com" resolve to the same device.
 	// Default: ["local"]
 	zones []string
+
+	// persist holds the debounce state for automatic disk persistence.
+	// nil when persistence is not enabled (e.g., in tests).
+	persist *persistState
 }
 
 // NewDeviceStore creates an empty DeviceStore with the given zone suffix.
@@ -239,7 +244,7 @@ func (ds *DeviceStore) LookupName(fqdn string, qtype uint16) []DnsRecord {
 }
 
 // LookupReverse returns PTR records for a reverse DNS name.
-// Example: LookupReverse("100.1.168.192.in-addr.arpa")
+// Example: LookupReverse("100.2.0.192.in-addr.arpa")
 func (ds *DeviceStore) LookupReverse(reverseName string) []DnsRecord {
 	ds.mu.RLock()
 	defer ds.mu.RUnlock()
@@ -279,6 +284,14 @@ func (ds *DeviceStore) GetAllDevices() []Device {
 	for _, d := range ds.devices {
 		result = append(result, *d)
 	}
+	sort.Slice(result, func(i, j int) bool {
+		a := strings.ToLower(result[i].GetDisplayName())
+		b := strings.ToLower(result[j].GetDisplayName())
+		if a != b {
+			return a < b
+		}
+		return result[i].IPv4 < result[j].IPv4
+	})
 	return result
 }
 
@@ -308,6 +321,9 @@ func (ds *DeviceStore) FindDeviceByHostname(hostname string) *Device {
 	ds.mu.RLock()
 	defer ds.mu.RUnlock()
 	id := ds.deviceByHostname[strings.ToLower(hostname)]
+	if id == "" {
+		id = ds.deviceByHostname[hostnameKey(hostname)]
+	}
 	if id == "" {
 		return nil
 	}
@@ -355,6 +371,13 @@ func (ds *DeviceStore) FindDeviceByIP(ip string) *Device {
 
 // UpsertDevice adds or updates a device in the store and regenerates
 // its DNS records. The device is matched by ID if it already exists.
+//
+// IP conflict eviction: if the device being upserted carries an IPv4 or
+// IPv6 address that is currently assigned to a DIFFERENT device, that
+// address is cleared from the other device first. This ensures IP→device
+// uniqueness — the most recent authoritative source (DDNS, DHCP lease,
+// passive observation) always wins.
+//
 // Returns the device ID.
 func (ds *DeviceStore) UpsertDevice(device *Device) string {
 	ds.mu.Lock()
@@ -364,7 +387,14 @@ func (ds *DeviceStore) UpsertDevice(device *Device) string {
 		device.ID = generateID()
 	}
 
+	// Evict conflicting IPs from other devices before merge.
+	// This must happen before we read 'existing' so that the evicted
+	// device's fields are already cleared.
+	ds.evictConflictingIP(device.ID, device.IPv4, device.IPv6)
+
 	now := time.Now()
+	observedHosts := append([]string(nil), device.Hostnames...)
+	observedMDNS := append([]string(nil), device.MDNSNames...)
 	existing := ds.devices[device.ID]
 	if existing != nil {
 		// Merge: preserve fields the caller didn't set
@@ -384,10 +414,10 @@ func (ds *DeviceStore) UpsertDevice(device *Device) string {
 		for _, s := range existing.Sources {
 			device.AddSource(s)
 		}
-		// Merge hostnames (deduplicate)
-		device.Hostnames = mergeStringSlice(device.Hostnames, existing.Hostnames)
-		device.MDNSNames = mergeStringSlice(device.MDNSNames, existing.MDNSNames)
-		device.MACs = mergeStringSlice(device.MACs, existing.MACs)
+		// Keep existing names first so a later mDNS alias cannot become the title.
+		device.Hostnames = mergeStringSlice(existing.Hostnames, device.Hostnames)
+		device.MDNSNames = mergeStringSlice(existing.MDNSNames, device.MDNSNames)
+		device.MACs = mergeStringSlice(existing.MACs, device.MACs)
 
 		// Preserve existing IP addresses when new values are empty.
 		// This prevents discovery sources that lack IP info from wiping
@@ -403,13 +433,25 @@ func (ds *DeviceStore) UpsertDevice(device *Device) string {
 		if !device.Persistent && existing.Persistent {
 			device.Persistent = true
 		}
+		if device.LastDNSQuery.IsZero() && !existing.LastDNSQuery.IsZero() {
+			device.LastDNSQuery = existing.LastDNSQuery
+		}
+		// Ping results are owned by ProbeReachability, not discovery.
+		device.Online = existing.Online
+		device.PingStatus = existing.PingStatus
+		device.LastPing = existing.LastPing
+		device.PingRTTMs = existing.PingRTTMs
 	} else {
 		if device.FirstSeen.IsZero() {
 			device.FirstSeen = now
 		}
+		if device.PingStatus == "" {
+			device.PingStatus = PingStatusUnknown
+		}
+		device.Online = false
 	}
 	device.LastSeen = now
-	device.Online = true
+	ds.stampObservedNames(device, existing, observedHosts, observedMDNS, now)
 
 	// Derive DNS name if not set
 	if device.DNSName == "" {
@@ -421,6 +463,7 @@ func (ds *DeviceStore) UpsertDevice(device *Device) string {
 
 	ds.devices[device.ID] = device
 	ds.rebuildIndexes()
+	ds.scheduleSave()
 
 	return device.ID
 }
@@ -432,10 +475,14 @@ func (ds *DeviceStore) RemoveDevice(id string) {
 
 	delete(ds.devices, id)
 	ds.rebuildIndexes()
+	ds.scheduleSave()
 }
 
 // UpdateDeviceIP updates a device's IP address (v4 or v6) and regenerates
 // DNS records. This is the hot path for DHCP renewals and DDNS updates.
+//
+// Evicts the given IPs from any other device that currently holds them,
+// ensuring IP→device uniqueness (the most recent update wins).
 func (ds *DeviceStore) UpdateDeviceIP(id string, ipv4 string, ipv6 string) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
@@ -444,6 +491,9 @@ func (ds *DeviceStore) UpdateDeviceIP(id string, ipv4 string, ipv6 string) {
 	if device == nil {
 		return
 	}
+
+	// Evict conflicting IPs from other devices first
+	ds.evictConflictingIP(id, ipv4, ipv6)
 
 	changed := false
 	if ipv4 != "" && ipv4 != device.IPv4 {
@@ -456,8 +506,8 @@ func (ds *DeviceStore) UpdateDeviceIP(id string, ipv4 string, ipv6 string) {
 	}
 	if changed {
 		device.LastSeen = time.Now()
-		device.Online = true
 		ds.rebuildIndexes()
+		ds.scheduleSave()
 	}
 }
 
@@ -480,10 +530,12 @@ func (ds *DeviceStore) ClearDeviceAddress(id string, clearIPv4, clearIPv6 bool) 
 		device.IPv6 = ""
 	}
 	ds.rebuildIndexes()
+	ds.scheduleSave()
 }
 
-// TouchDevice updates the LastSeen timestamp for a device.
-// Used by passive discovery when we see a query from a known device.
+// TouchDevice updates LastSeen and LastDNSQuery for a device.
+// Used by passive discovery when we see a DNS query from a known device.
+// Does not change ping-based Online status.
 func (ds *DeviceStore) TouchDevice(id string) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
@@ -492,18 +544,23 @@ func (ds *DeviceStore) TouchDevice(id string) {
 	if device == nil {
 		return
 	}
-	device.LastSeen = time.Now()
-	device.Online = true
+	now := time.Now()
+	device.LastSeen = now
+	device.LastDNSQuery = now
 }
 
-// MarkOffline sets devices that haven't been seen recently to offline.
-// Should be called periodically (e.g., every minute).
+// MarkOffline is retained for tests and older callers. Online is now
+// ping-based; this only clears Online when LastSeen is older than threshold
+// and the device has never been probed.
 func (ds *DeviceStore) MarkOffline(threshold time.Duration) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
 	cutoff := time.Now().Add(-threshold)
 	for _, device := range ds.devices {
+		if device.PingStatus != "" && device.PingStatus != PingStatusUnknown {
+			continue
+		}
 		if device.LastSeen.Before(cutoff) {
 			device.Online = false
 		}
@@ -530,8 +587,10 @@ func (ds *DeviceStore) ImportLegacyRecords(records map[string]string) int {
 			device := ds.devices[existingID]
 			if device != nil {
 				if net.ParseIP(ip).To4() != nil {
+					ds.evictConflictingIP(existingID, ip, "")
 					device.IPv4 = ip
 				} else {
+					ds.evictConflictingIP(existingID, "", ip)
 					device.IPv6 = ip
 				}
 				device.AddSource(SourceManual)
@@ -547,11 +606,14 @@ func (ds *DeviceStore) ImportLegacyRecords(records map[string]string) int {
 				Sources:    []DiscoverySource{SourceManual},
 				FirstSeen:  time.Now(),
 				LastSeen:   time.Now(),
+				PingStatus: PingStatusUnknown,
 				Persistent: true,
 			}
 			if net.ParseIP(ip) != nil && net.ParseIP(ip).To4() != nil {
+				ds.evictConflictingIP(device.ID, ip, "")
 				device.IPv4 = ip
 			} else {
+				ds.evictConflictingIP(device.ID, "", ip)
 				device.IPv6 = ip
 			}
 			device.DisplayName = device.GetDisplayName()
@@ -560,6 +622,7 @@ func (ds *DeviceStore) ImportLegacyRecords(records map[string]string) int {
 		imported++
 	}
 	ds.rebuildIndexes()
+	ds.scheduleSave()
 	log.Printf("[Discovery] Imported %d legacy internal records", imported)
 	return imported
 }
@@ -590,7 +653,40 @@ func (ds *DeviceStore) deriveDNSName(device *Device) string {
 
 // rebuildIndexes regenerates all lookup maps and DNS records from devices.
 // MUST be called with ds.mu held for writing.
+// evictConflictingIP clears IPv4/IPv6 addresses from any device that
+// currently holds them, EXCEPT the device identified by 'keepID'.
+//
+// This enforces IP→device uniqueness: when a DHCP server, DDNS update,
+// or passive observation assigns an IP to a device, the old holder loses
+// it. Empty strings are skipped (no-op).
+//
+// MUST be called while ds.mu is held (caller holds Lock).
+func (ds *DeviceStore) evictConflictingIP(keepID string, ipv4, ipv6 string) {
+	if ipv4 != "" {
+		if otherID := ds.deviceByIP[ipv4]; otherID != "" && otherID != keepID {
+			if other := ds.devices[otherID]; other != nil {
+				log.Printf("[Discovery] IP conflict: evicting %s from device %s (%s) — reassigned to %s",
+					ipv4, other.GetDisplayName(), otherID, keepID)
+				other.IPv4 = ""
+			}
+		}
+	}
+	if ipv6 != "" {
+		if otherID := ds.deviceByIP[ipv6]; otherID != "" && otherID != keepID {
+			if other := ds.devices[otherID]; other != nil {
+				log.Printf("[Discovery] IP conflict: evicting %s from device %s (%s) — reassigned to %s",
+					ipv6, other.GetDisplayName(), otherID, keepID)
+				other.IPv6 = ""
+			}
+		}
+	}
+}
+
 func (ds *DeviceStore) rebuildIndexes() {
+	ds.stripForeignSelfAdvertisements()
+	ds.reclaimStolenNames()
+	ds.expireStaleNames(time.Now())
+
 	// Clear indexes
 	ds.recordsByName = make(map[string][]DnsRecord)
 	ds.recordsByReverse = make(map[string][]DnsRecord)
@@ -599,16 +695,23 @@ func (ds *DeviceStore) rebuildIndexes() {
 	ds.deviceByIP = make(map[string]string)
 
 	for _, device := range ds.devices {
-		// Index by hostnames
-		for _, h := range device.Hostnames {
+		// Index by hostnames (raw and normalized so "host.local" matches "host")
+		indexHost := func(h string) {
+			if h == "" {
+				return
+			}
 			ds.deviceByHostname[strings.ToLower(h)] = device.ID
+			if k := hostnameKey(h); k != "" {
+				ds.deviceByHostname[k] = device.ID
+			}
+		}
+		for _, h := range device.Hostnames {
+			indexHost(h)
 		}
 		for _, m := range device.MDNSNames {
-			ds.deviceByHostname[strings.ToLower(m)] = device.ID
+			indexHost(m)
 		}
-		if device.DNSName != "" {
-			ds.deviceByHostname[device.DNSName] = device.ID
-		}
+		indexHost(device.DNSName)
 
 		// Index by MACs
 		for _, mac := range device.MACs {
@@ -720,6 +823,140 @@ func (ds *DeviceStore) rebuildIndexes() {
 
 // mergeStringSlice merges two slices, deduplicating (case-insensitive).
 // Items from 'a' take precedence in ordering.
+func (ds *DeviceStore) stampObservedNames(device, existing *Device, hosts, mdns []string, now time.Time) {
+	seenH := map[string]time.Time{}
+	seenM := map[string]time.Time{}
+	if existing != nil {
+		for k, t := range existing.HostnameSeen {
+			seenH[k] = t
+		}
+		for k, t := range existing.MDNSNameSeen {
+			seenM[k] = t
+		}
+	}
+	for _, h := range hosts {
+		if k := hostnameKey(h); k != "" {
+			seenH[k] = now
+		}
+	}
+	for _, m := range mdns {
+		if k := hostnameKey(m); k != "" {
+			seenM[k] = now
+		}
+	}
+	device.HostnameSeen = seenH
+	device.MDNSNameSeen = seenM
+}
+
+// reclaimStolenNames enforces one hostname → one device. Ownership is
+// scored so a bare DNS label wins over the same name with a .local suffix,
+// independent of map iteration order.
+func (ds *DeviceStore) reclaimStolenNames() {
+	owner := map[string]string{}
+	score := map[string]int{}
+	claim := func(id, name string) {
+		k := hostnameKey(name)
+		if k == "" {
+			return
+		}
+		s := hostnameClaimScore(name)
+		if prev, ok := score[k]; !ok || s > prev {
+			owner[k] = id
+			score[k] = s
+		}
+	}
+	for _, d := range ds.devices {
+		claim(d.ID, d.DNSName)
+		if len(d.Hostnames) > 0 {
+			claim(d.ID, d.Hostnames[0])
+		}
+	}
+	for _, d := range ds.devices {
+		d.Hostnames = filterNamesNotOwnedByOthers(d.Hostnames, d.ID, owner)
+		d.MDNSNames = filterNamesNotOwnedByOthers(d.MDNSNames, d.ID, owner)
+		ds.refreshDerivedNames(d)
+	}
+}
+
+func hostnameClaimScore(name string) int {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.TrimSuffix(n, ".")
+	k := hostnameKey(n)
+	if k != "" && n == k {
+		return 2
+	}
+	return 1
+}
+
+func filterNamesNotOwnedByOthers(names []string, id string, owner map[string]string) []string {
+	out := names[:0:0]
+	for _, n := range names {
+		k := hostnameKey(n)
+		if k != "" && owner[k] != "" && owner[k] != id {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// expireStaleNames drops extra hostnames and mDNS aliases that have not been
+// observed within NameTTL. Unstamped extras (legacy persist) expire immediately.
+// The primary hostname (Hostnames[0]) is kept as identity.
+func (ds *DeviceStore) expireStaleNames(now time.Time) {
+	for _, d := range ds.devices {
+		if len(d.Hostnames) > 1 {
+			kept := d.Hostnames[:1]
+			for _, h := range d.Hostnames[1:] {
+				k := hostnameKey(h)
+				seen := d.HostnameSeen[k]
+				if !seen.IsZero() && now.Sub(seen) < NameTTL {
+					kept = append(kept, h)
+				}
+			}
+			d.Hostnames = kept
+		}
+		keptMDNS := d.MDNSNames[:0:0]
+		for _, m := range d.MDNSNames {
+			k := hostnameKey(m)
+			seen := d.MDNSNameSeen[k]
+			if !seen.IsZero() && now.Sub(seen) < NameTTL {
+				keptMDNS = append(keptMDNS, m)
+			}
+		}
+		d.MDNSNames = keptMDNS
+		ds.refreshDerivedNames(d)
+	}
+}
+
+func (ds *DeviceStore) refreshDerivedNames(d *Device) {
+	if !dnsNameMatchesNames(d) {
+		d.DNSName = ds.deriveDNSName(d)
+	}
+	d.DisplayName = d.GetDisplayName()
+}
+
+func dnsNameMatchesNames(d *Device) bool {
+	if d.DNSName == "" {
+		return false
+	}
+	k := hostnameKey(d.DNSName)
+	if hostnameKey(d.ManualName) == k {
+		return true
+	}
+	for _, h := range d.Hostnames {
+		if hostnameKey(h) == k {
+			return true
+		}
+	}
+	for _, m := range d.MDNSNames {
+		if hostnameKey(m) == k {
+			return true
+		}
+	}
+	return false
+}
+
 func mergeStringSlice(a, b []string) []string {
 	seen := make(map[string]bool)
 	var result []string

@@ -47,6 +47,7 @@ func (ds *DeviceStore) ObservePassiveQuery(clientIP string) {
 			} else {
 				ds.UpdateDeviceIP(existingByMAC.ID, "", clientIP)
 			}
+			ds.TouchDevice(existingByMAC.ID)
 			log.Printf("[Discovery] Passive: updated IP for device %s (%s → %s)",
 				existingByMAC.GetDisplayName(), existingByMAC.IPv4, clientIP)
 			return
@@ -56,11 +57,12 @@ func (ds *DeviceStore) ObservePassiveQuery(clientIP string) {
 	// Completely new device — create a passive entry
 	now := time.Now()
 	device := &Device{
-		Source:    SourcePassive,
-		Sources:   []DiscoverySource{SourcePassive},
-		FirstSeen: now,
-		LastSeen:  now,
-		Online:    true,
+		Source:       SourcePassive,
+		Sources:      []DiscoverySource{SourcePassive},
+		FirstSeen:    now,
+		LastSeen:     now,
+		LastDNSQuery: now,
+		PingStatus:   PingStatusUnknown,
 	}
 
 	if net.ParseIP(clientIP) != nil && net.ParseIP(clientIP).To4() != nil {
@@ -82,7 +84,7 @@ func (ds *DeviceStore) ObservePassiveQuery(clientIP string) {
 //
 // On Linux, reads /proc/net/arp which is fast (virtual filesystem).
 // Format: IP address, HW type, Flags, HW address, Mask, Device
-// Example: 192.168.1.100 0x1 0x2 aa:bb:cc:dd:ee:ff * eth0
+// Example: 192.0.2.10 0x1 0x2 aa:bb:cc:dd:ee:ff * eth0
 //
 // On non-Linux systems, returns "" (future: support arp -a, ndp).
 func LookupARPEntry(ip string) string {

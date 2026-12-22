@@ -1,4 +1,5 @@
 import type { UserType } from "../types";
+import { isSessionRequest, jwtExpiryMs, sessionAction } from "./session";
 
 // const apiBaseUrl = import.meta.env.VITE_APP_API_BASE_URL;
 const env = import.meta.env;
@@ -15,12 +16,16 @@ function getBasePath(): string {
   return bp;
 }
 
+let fetchPatched = false;
+let onSessionUnauthorized: () => void = () => {};
+
 class AppAPI {
   baseURL: string;
   headers: Record<string, string>;
   onUnauthorizedcallMe: () => void;
   loggedIn: boolean;
   jwtToken: string;
+  private sessionTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor() {
     const jwt = localStorage.getItem("jwt");
@@ -33,6 +38,49 @@ class AppAPI {
     this.onUnauthorizedcallMe = () => {
       // window.location.hash = "#/loggedOut";
     };
+    this.installSessionWatch();
+  }
+
+  private installSessionWatch() {
+    if (typeof window === "undefined") return;
+    const check = () => {
+      if (this.loggedIn) this.armSessionTimer();
+    };
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") check();
+    });
+    window.addEventListener("focus", check);
+    if (fetchPatched) return;
+    fetchPatched = true;
+    const orig = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await orig(input, init);
+      if (response.status === 401 && isSessionRequest(input)) {
+        onSessionUnauthorized();
+      }
+      return response;
+    };
+  }
+
+  private clearSessionTimer() {
+    if (this.sessionTimer !== undefined) {
+      clearTimeout(this.sessionTimer);
+      this.sessionTimer = undefined;
+    }
+  }
+
+  // Leave the dashboard at exp. A new login stores a new token and arms again.
+  armSessionTimer() {
+    this.clearSessionTimer();
+    const token = this.jwtToken || localStorage.getItem("jwt");
+    if (sessionAction(token, Date.now()) === "logout") {
+      this.onUnauthorizedcallMe();
+      return;
+    }
+    const exp = jwtExpiryMs(token);
+    if (exp == null) return;
+    const delay = Math.min(exp - Date.now(), 2_147_483_647);
+    this.sessionTimer = setTimeout(() => this.armSessionTimer(), delay);
   }
 
   verifyToken(): Promise<boolean> {
@@ -41,24 +89,28 @@ class AppAPI {
         this.jwtToken = localStorage.getItem("jwt") || "";
         this.setLoggedIn(this.jwtToken);
         return true;
-      } else {
-        return false;
       }
+      this.setLoggedOut();
+      return false;
     });
   }
 
   setLoggedIn(jwtToken: string) {
     this.jwtToken = jwtToken;
     this.loggedIn = true;
+    this.armSessionTimer();
   }
 
   setLoggedOut() {
+    this.clearSessionTimer();
     localStorage.removeItem("jwt");
+    this.jwtToken = "";
     this.loggedIn = false;
   }
 
   onUnauthorized(callMe: () => void) {
     this.onUnauthorizedcallMe = callMe;
+    onSessionUnauthorized = callMe;
   }
 
   setHeaders(headers: Record<string, string>) {
